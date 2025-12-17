@@ -1,0 +1,106 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: trading_signals_db
+    environment:
+      POSTGRES_USER: trading_user
+      POSTGRES_PASSWORD: trading_pass
+      POSTGRES_DB: trading_signals
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trading_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # MLflow Server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.7.1
+    container_name: mlflow_server
+    ports:
+      - "5000:5000"
+    environment:
+      - BACKEND_URI=postgresql://trading_user:trading_pass@postgres:5432/trading_signals
+    command: >
+      mlflow server
+      --backend-store-uri postgresql://trading_user:trading_pass@postgres:5432/trading_signals
+      --default-artifact-root ./mlruns
+      --host 0.0.0.0
+      --port 5000
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - mlflow_data:/mlflow
+
+  # FastAPI Backend
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: trading_signals_api
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql://trading_user:trading_pass@postgres:5432/trading_signals
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - ALPHA_VANTAGE_KEY=${ALPHA_VANTAGE_KEY}
+      - FMP_KEY=${FMP_KEY}
+      - BINANCE_API_KEY=${BINANCE_API_KEY}
+      - BINANCE_SECRET_KEY=${BINANCE_SECRET_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    volumes:
+      - ./logs:/app/logs
+    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Streamlit Dashboard
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: trading_signals_dashboard
+    ports:
+      - "8501:8501"
+    environment:
+      - DATABASE_URL=postgresql://trading_user:trading_pass@postgres:5432/trading_signals
+      - ALPHA_VANTAGE_KEY=${ALPHA_VANTAGE_KEY}
+      - FMP_KEY=${FMP_KEY}
+      - BINANCE_API_KEY=${BINANCE_API_KEY}
+      - BINANCE_SECRET_KEY=${BINANCE_SECRET_KEY}
+    depends_on:
+      - api
+    volumes:
+      - ./logs:/app/logs
+    command: streamlit run app/dashboard/app.py --server.port 8501 --server.address 0.0.0.0
+
+  # Prefect Server (Optional - for workflow orchestration)
+  prefect:
+    image: prefecthq/prefect:2.13.0-python3.10
+    container_name: prefect_server
+    ports:
+      - "4200:4200"
+    environment:
+      - PREFECT_SERVER_API_HOST=0.0.0.0
+      - PREFECT_API_DATABASE_CONNECTION_URL=postgresql://trading_user:trading_pass@postgres:5432/trading_signals
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: prefect server start --host 0.0.0.0
+
+volumes:
+  postgres_data:
+  mlflow_data:
+
+networks:
+  default:
+    name: trading_signals_network
